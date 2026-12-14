@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ctypes, time, array, struct, itertools, dataclasses
+import ctypes, time, array, struct, itertools, dataclasses, re
 from typing import cast, Any
 from tinygrad.runtime.autogen import nv, nv_570 as nv_gpu, pci
 from tinygrad.helpers import lo32, hi32, DEBUG, round_up, round_down, fetch_fw, wait_cond, ceildiv
@@ -73,6 +73,11 @@ class NVRpcQueue:
 
       self.gsp.nvdev.is_err_state |= hdr.function in {nv.NV_VGPU_MSG_EVENT_OS_ERROR_LOG, nv.NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED}
 
+      if hdr.function == nv.NV_VGPU_MSG_EVENT_GSP_POST_NOCAT_RECORD and DEBUG >= 2 and len(msg) >= 0xb4:
+        src, code, err_id, bugcheck = msg[0x10], *struct.unpack_from("<I", msg, 0x14), *struct.unpack_from("<Q", msg, 0x60), *struct.unpack_from("<I", msg, 0xac)
+        print(f"nv {self.gsp.nvdev.devfmt}: NOCAT source={src} code={code:#x} id={err_id:#x} bugcheck={bugcheck:#x} "
+              f"text={[t.decode() for t in re.findall(rb'[ -~]{4,}', msg[:0xb4])]}")
+
       # Update the read pointer
       self.rx_view[0] = (self.rx_view[0] + round_up(hdr.length, self.tx.msgSize) // self.tx.msgSize) % self.tx.msgCount
       System.memory_barrier()
@@ -107,7 +112,7 @@ class NV_FLCN(NV_IP):
     self.prep_ucode()
     self.prep_booter()
 
-  def prep_ucode(self):
+  def read_vbios_fwsec_descs(self) -> tuple[memoryview, list[tuple[int, int]]]:
     vbios_bytes, vbios_off = memoryview(bytes(array.array('I', self.nvdev.mmio[0x00300000//4:(0x00300000+0x100000)//4]))), 0
     while True:
       pci_blck = vbios_bytes[vbios_off + nv.OFFSETOF_PCI_EXP_ROM_PCI_DATA_STRUCT_PTR:].cast('H')[0]
@@ -122,6 +127,7 @@ class NV_FLCN(NV_IP):
     bit_header = nv.BIT_HEADER_V1_00.from_buffer_copy(vbios_bytes[(bit_addr:=0x1b0):bit_addr + ctypes.sizeof(nv.BIT_HEADER_V1_00)])
     assert bit_header.Signature == 0x00544942, f"Invalid BIT header signature {hex(bit_header.Signature)}"
 
+    descs:list[tuple[int, int]] = [] # (application id, descriptor offset)
     for i in range(bit_header.TokenEntries):
       bit = nv.BIT_TOKEN_V1_00.from_buffer_copy(vbios_bytes[bit_addr + bit_header.HeaderSize + i * bit_header.TokenSize:])
       if bit.TokenId != nv.BIT_TOKEN_FALCON_DATA or bit.DataVersion != 2 or bit.DataSize < nv.BIT_DATA_FALCON_DATA_V2_SIZE_4: continue
@@ -130,11 +136,15 @@ class NV_FLCN(NV_IP):
       ucode_hdr = nv.FALCON_UCODE_TABLE_HDR_V1.from_buffer_copy(vbios_bytes[(table_ptr:=expansion_rom_off + falcon_data.FalconUcodeTablePtr):])
       for j in range(ucode_hdr.EntryCount):
         ucode_entry = nv.FALCON_UCODE_TABLE_ENTRY_V1.from_buffer_copy(vbios_bytes[table_ptr + ucode_hdr.HeaderSize + j * ucode_hdr.EntrySize:])
-        if ucode_entry.ApplicationID != nv.FALCON_UCODE_ENTRY_APPID_FWSEC_PROD: continue
+        # 0x05 is FIRMWARE_SEC_LIC, which some Turing boards use instead of FWSEC_PROD
+        if ucode_entry.ApplicationID in (0x05, nv.FALCON_UCODE_ENTRY_APPID_FWSEC_PROD):
+          descs.append((ucode_entry.ApplicationID, expansion_rom_off + ucode_entry.DescPtr))
+    return vbios_bytes, descs
 
-        ucode_desc_hdr = nv.FALCON_UCODE_DESC_HEADER.from_buffer_copy(vbios_bytes[expansion_rom_off + ucode_entry.DescPtr:])
-        ucode_desc_off = expansion_rom_off + ucode_entry.DescPtr
-        ucode_desc_size = ucode_desc_hdr.vDesc >> 16
+  def prep_ucode(self):
+    vbios_bytes, descs = self.read_vbios_fwsec_descs()
+    ucode_desc_off = [off for app, off in descs if app == nv.FALCON_UCODE_ENTRY_APPID_FWSEC_PROD][-1]
+    ucode_desc_size = nv.FALCON_UCODE_DESC_HEADER.from_buffer_copy(vbios_bytes[ucode_desc_off:]).vDesc >> 16
 
     self.desc_v3 = nv.FALCON_UCODE_DESC_V3.from_buffer_copy(vbios_bytes[ucode_desc_off:ucode_desc_off + ucode_desc_size])
 
@@ -357,6 +367,8 @@ class NV_GSP(NV_IP):
     self.gpfifo_class, self.compute_class, self.dma_class = nv_gpu.AMPERE_CHANNEL_GPFIFO_A, nv_gpu.AMPERE_COMPUTE_B, nv_gpu.AMPERE_DMA_COPY_B
     self.viddec_class = {"AD":nv_gpu.NVC9B0_VIDEO_DECODER, "GB":nv_gpu.NVCFB0_VIDEO_DECODER}.get(self.nvdev.chip_name[:2]) # nvdec: ada and blackwell
     match self.nvdev.chip_name[:2]:
+      case "TU":
+        self.gpfifo_class,self.compute_class,self.dma_class=nv_gpu.TURING_CHANNEL_GPFIFO_A,nv_gpu.TURING_COMPUTE_A,nv_gpu.TURING_DMA_COPY_A
       case "AD": self.compute_class = nv_gpu.ADA_COMPUTE_A
       case "GB":
         self.gpfifo_class,self.compute_class,self.dma_class=nv_gpu.BLACKWELL_CHANNEL_GPFIFO_A,nv_gpu.BLACKWELL_COMPUTE_B,nv_gpu.BLACKWELL_DMA_COPY_B
@@ -399,9 +411,11 @@ class NV_GSP(NV_IP):
     libos_args_view[:sum(ctypes.sizeof(s) for s in libos_structs)] = b''.join(bytes(s) for s in libos_structs)
 
   def init_gsp_image(self):
-    _, sections, _ = elf_loader(fetch_fw("nvidia/ga102/gsp", "gsp-570.144.bin", "a8c3ebeed280323aedb51c061f321e73379cce7a9ae643a33dd03915df027f7f"))
+    fw_dir, sha = ("tu102", "3052aee2872182a14d8d7c069e3a14fe4642405894b24692c4aca4101dfb1809") if self.nvdev.turing else \
+      ("ga102", "a8c3ebeed280323aedb51c061f321e73379cce7a9ae643a33dd03915df027f7f")
+    _, sections, _ = elf_loader(fetch_fw(f"nvidia/{fw_dir}/gsp", "gsp-570.144.bin", sha))
     self.gsp_image = next((sh.content for sh in sections if sh.name == ".fwimage"))
-    signature = next((sh.content for sh in sections if sh.name == (f".fwsignature_{self.nvdev.chip_name[:4].lower()}x")))
+    signature = next((sh.content for sh in sections if sh.name == f".fwsignature_{self.nvdev.sig_name}"))
 
     # Build radix3
     npages = [0, 0, 0, round_up(len(self.gsp_image), 0x1000) // 0x1000]
@@ -423,7 +437,8 @@ class NV_GSP(NV_IP):
     self.gsp_signature_bar1 = gsp_sig_addrs[0]
 
   def init_boot_binary_image(self):
-    sha = {"ga102":"82428f532240727e95bb3083fbaaba9b2cc7b937314323f2d546ce7245f27fad",
+    sha = {"tu102":"12e987b636c2f00fa40f42fd95097515c0817b158119c584049a37faf38f8f96",
+           "ga102":"82428f532240727e95bb3083fbaaba9b2cc7b937314323f2d546ce7245f27fad",
            "ad102":"65ab2e6b6e0fca95365c4deac79a34582abcfeb15b6ae234138f22e7183118a8",
            "gb202":"d40b48e431d1707dc77af3605db358ed7a32ebfc2830eb74de2eddb4d3025071"}[self.nvdev.fw_name]
     h = nv.struct_nvfw_bin_hdr.from_buffer_copy(b:=fetch_fw(f"nvidia/{self.nvdev.fw_name}/gsp", "bootloader-570.144.bin", sha))
@@ -444,6 +459,10 @@ class NV_GSP(NV_IP):
     if self.nvdev.fmc_boot:
       m = nv.GspFwWprMeta(**common, vgaWorkspaceSize=0x20000, pmuReservedSize=0x1820000, nonWprHeapSize=0x220000, gspFwHeapSize=0x8700000,
         frtsSize=0x100000)
+    elif self.nvdev.turing:
+      from tinygrad.runtime.support.nv.turing import wpr_layout
+      m = nv.GspFwWprMeta(**common, **wpr_layout(self.nvdev.vram_size, self.nvdev.rreg(0x625f04), boot_sz, radix3_sz))
+      assert self.nvdev.flcn.frts_offset == m.frtsOffset, f"FRTS mismatch: {self.nvdev.flcn.frts_offset} != {m.frtsOffset}"
     else:
       m = nv.GspFwWprMeta(**common, vgaWorkspaceSize=(vga_sz:=0x100000), vgaWorkspaceOffset=(vga_off:=self.nvdev.vram_size-vga_sz),
         gspFwWprEnd=vga_off, frtsSize=(frts_sz:=0x100000), frtsOffset=(frts_off:=vga_off-frts_sz), bootBinOffset=(boot_off:=frts_off-boot_sz),
@@ -469,6 +488,10 @@ class NV_GSP(NV_IP):
     self.rpc_rm_alloc(hParent=0x0, hClass=0x0, params=nv_gpu.NV0000_ALLOC_PARAMETERS())
     dev = self.rpc_rm_alloc(hParent=self.priv_root, hClass=nv_gpu.NV01_DEVICE_0, params=nv_gpu.NV0080_ALLOC_PARAMETERS(hClientShare=self.priv_root))
     subdev = self.rpc_rm_alloc(hParent=dev, hClass=nv_gpu.NV20_SUBDEVICE_0, params=nv_gpu.NV2080_ALLOC_PARAMETERS())
+    if self.nvdev.turing:
+      self.mthdbuf_size = self.rpc_rm_control(subdev, nv_gpu.NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE,
+                                              nv_gpu.NV2080_CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE_PARAMS()).size
+      if DEBUG >= 2: print(f"nv {self.nvdev.devfmt}: fault method buffer size {self.mthdbuf_size:#x}")
     vaspace = self.rpc_rm_alloc(hParent=dev, hClass=nv_gpu.FERMI_VASPACE_A, params=nv_gpu.NV_VASPACE_ALLOCATION_PARAMETERS())
 
     di = self.rpc_rm_control(subdev, nv_gpu.NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE, nv_gpu.NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE_PARAMS())
@@ -485,9 +508,11 @@ class NV_GSP(NV_IP):
     self.rpc_rm_control(hObject=vaspace, cmd=nv_gpu.NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, params=bufs_p)
 
     gpfifo_area = self.nvdev.mm.valloc(4 << 10, contiguous=True)
-    userd = nv_gpu.NV_MEMORY_DESC_PARAMS(base=gpfifo_area.paddrs[0][0] + 0x20 * 8, size=0x20, addressSpace=2, cacheAttrib=0)
+    # Turing wants USERD aligned to its 512 bytes, and no error notifier named when none is given (internalFlags)
+    userd_off, userd_sz, internal = (0x200, 0x200, 0x16) if self.nvdev.turing else (0x20 * 8, 0x20, 0x1a)
+    userd = nv_gpu.NV_MEMORY_DESC_PARAMS(base=gpfifo_area.paddrs[0][0] + userd_off, size=userd_sz, addressSpace=2, cacheAttrib=0)
     gg_params = nv_gpu.NV_CHANNELGPFIFO_ALLOCATION_PARAMETERS(gpFifoOffset=gpfifo_area.va_addr, gpFifoEntries=32, engineType=0x1, cid=3,
-      hVASpace=vaspace, userdOffset=(ctypes.c_uint64*8)(0x20 * 8), userdMem=userd, internalFlags=0x1a, flags=0x200320)
+      hVASpace=vaspace, userdOffset=(ctypes.c_uint64*8)(userd_off), userdMem=userd, internalFlags=internal, flags=0x200320)
     ch_gpfifo = self.rpc_rm_alloc(hParent=dev, hClass=self.gpfifo_class, params=gg_params)
 
     gr_ctx_bufs_info = self.rpc_rm_control(hObject=subdev, cmd=nv_gpu.NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
@@ -537,12 +562,17 @@ class NV_GSP(NV_IP):
 
   def rpc_rm_alloc(self, hParent:int, hClass:int, params:Any, client=None) -> int:
     if hClass == self.gpfifo_class:
-      ramfc_alloc = self.nvdev.mm.valloc(0x1000, contiguous=True)
-      params.ramfcMem = nv_gpu.NV_MEMORY_DESC_PARAMS(base=ramfc_alloc.paddrs[0][0], size=0x200, addressSpace=2, cacheAttrib=0)
-      params.instanceMem = nv_gpu.NV_MEMORY_DESC_PARAMS(base=ramfc_alloc.paddrs[0][0], size=0x1000, addressSpace=2, cacheAttrib=0)
+      cache = 1 if self.nvdev.turing else 0
+      ramfc_alloc = self.nvdev.mm.valloc(0x1000, contiguous=True, zero=self.nvdev.turing)
+      params.ramfcMem = nv_gpu.NV_MEMORY_DESC_PARAMS(base=ramfc_alloc.paddrs[0][0], size=0x200, addressSpace=2, cacheAttrib=cache)
+      params.instanceMem = nv_gpu.NV_MEMORY_DESC_PARAMS(base=ramfc_alloc.paddrs[0][0], size=0x1000, addressSpace=2, cacheAttrib=cache)
 
-      _, method_paddr, _ = self.nvdev._alloc_boot_mem(0x5000, sysmem=False)
-      params.mthdbufMem = nv_gpu.NV_MEMORY_DESC_PARAMS(base=method_paddr, size=0x5000, addressSpace=2, cacheAttrib=0)
+      if self.nvdev.turing: # fault method buffer in system memory, with the size this GPU reports
+        _, _, method_addrs = self.nvdev._alloc_boot_mem(self.mthdbuf_size, sysmem=True, contiguous=True)
+        params.mthdbufMem = nv_gpu.NV_MEMORY_DESC_PARAMS(base=method_addrs[0], size=self.mthdbuf_size, addressSpace=1, cacheAttrib=0)
+      else:
+        _, method_paddr, _ = self.nvdev._alloc_boot_mem(0x5000, sysmem=False)
+        params.mthdbufMem = nv_gpu.NV_MEMORY_DESC_PARAMS(base=method_paddr, size=0x5000, addressSpace=2, cacheAttrib=0)
 
       if client is not None and client != self.priv_root and params.hObjectError != 0:
         params.errorNotifierMem = nv_gpu.NV_MEMORY_DESC_PARAMS(base=0, size=0xecc, addressSpace=0, cacheAttrib=0)

@@ -1,0 +1,39 @@
+# Turing (TU116, GTX 1660 SUPER, 10de:21c4) on Apple Silicon through TinyGPU
+
+Goal: compute (inference) only. No display, no Metal, no games.
+Base: 33cd373a, the parent of 226556dd ("remove hcq1 remote for now"), the last revision with `APLRemotePCIDevice`.
+The TinyGPU driver extension already matches any NVIDIA display device, so no new driver extension is needed.
+
+Status (2026-12-14): **GSP-RM boots on the real card from an M1.** `boot.py fwsec` and `boot.py gsp` both pass: GSP_INIT_DONE,
+golden context (channel, compute and copy objects), clean shutdown. No data has been copied or computed yet.
+
+Two things the golden channel needed on Turing (without them GSP-RM asserts "Bus Error" and never replies): USERD
+aligned to 512 bytes, and internalFlags 0x16 (no error notifier). Both were changed together, so which one mattered is
+not known. The method buffer (system memory, size from CE_GET_FAULT_METHOD_BUFFER_SIZE) and cache attributes follow
+nvdriver; the failure happened both with and without that change.
+
+Next: a copy through tinygrad's own channels (`NVDevice`), then QMD 2.2 and a compiler.
+
+## Done
+1. Device match (0x2180 block: TU116) and chip name in `ops_nv.py` / `nvdev.py`; FB size from 0x100ce0.
+2. Firmware: linux-firmware 570.144, the version tinygrad already uses, with `.fwsignature_tu11x`.
+3. Falcon boot in `support/nv/turing.py` (FWSEC V2 through the generic bootloader, Booter on SEC2), WPR layout.
+4. Turing GPFIFO, compute and copy classes.
+
+## Left
+- User channels on hardware (`NVDevice`): they have their own parameters and may need the same two fixes.
+- QMD 2.2 (step 5): `NVProgram` raises NotImplementedError for Turing. nvdriver `tests/native-compute/oracle.c`
+  fills one in; the field header (clc3c0qmd.h) comes from NVIDIA's open-gpu-doc.
+- Compiler (step 6): sm_75 through nvcc in Docker, or NAK. No tensor cores on TU116, so those kernels must be off.
+- A second run finds WPR2 up and resets the card through PCI; if TU116 does not come back, power cycle the enclosure.
+
+## Reference: nvdriver (https://github.com/nvdriver/nvdriver, MIT, checkout at e3ad3048 in ../nvdriver)
+Linux-only kernel module in Rust, so it is a reference to port from, not something to load. It reports GSP-RM boot and
+CUDA kernel checks on a GTX 1660 SUPER (TU116, 10de:21c4) in a VFIO guest (its PR #845); not verified here.
+- `src/nvidia/kernel/ga10x_gsp.rs`: `fwsec_frts`, `bootloader_load`, `booter_build`, `tu_booter` (step 3).
+- `src/nvidia/src/gpu/ga10x_gsp.rs`: `parse_booter`, `patch_fwsec_dmem`, `parse_riscv_bootloader`.
+- `src/nvidia/src/gpu/ucode/`: `booter_load_tu116.bin`, `falcon_bl_tu102.bin`, `gsp_rm_boot_tu10x.bin`, taken from
+  NVIDIA's MIT open modules at 580.178.04 (notices in `licenses/`). This is an alternative to linux-firmware 570.144
+  in step 2; it means matching GSP image and RPC structs to 580.
+- Its NOTICE says parts were reconstructed from NVIDIA's proprietary 580 package. Port from NVIDIA's open modules
+  where both cover the same thing.
