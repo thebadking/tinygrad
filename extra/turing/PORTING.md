@@ -44,7 +44,14 @@ documented Booter buffer overflow in `GspFwWprMeta`'s own signature fields, used
 two registers that halve GeForce's tensor-core rate, then write them directly). The byte-level payload construction
 is checked word-for-word against gpu-unlock's own `payload.c`, compiled and run separately (`TestAmpereUnlock`). The
 driver flow (reusing this project's own FWSEC/Booter code, since GA10x already boots through the same `NV_FLCN` path
-as Turing) is written but has run on nothing: there is no Ampere card in this project. `unlock_tensor_cores()` is not
+as Turing) is written but has run on nothing: there is no Ampere card in this project. The user has already run gpu-unlock itself on this exact 3090 Ti on Linux on another machine, successfully. That
+confirms the hard, card-specific part -- whether this silicon's Booter firmware revision matches the published GA102
+gadget offsets -- for this card. What's still unverified is this port's own plumbing: driving the same exploit
+through this project's FWSEC/Booter code and TinyGPU's PCI reset instead of the Linux kernel module's. The PCI reset
+step itself is not new or risky here: `pci_dev.reset()` is the same call this project's own boot path already uses
+successfully against the real 1660 SUPER through TinyGPU (visible in boot.log as "WPR2 is up. Issuing a full
+reset."), so only whether it behaves like a true FLR for keeping SS0/SS1 across it is open, not whether it works at
+all. `unlock_tensor_cores()` is not
 called from anywhere. Before running it on real hardware: read the module's docstring, watch its log, and treat an
 unexpected failure as a reason to stop, not retry.
 
