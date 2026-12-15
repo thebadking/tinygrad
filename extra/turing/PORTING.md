@@ -12,7 +12,12 @@ aligned to 512 bytes, and internalFlags 0x16 (no error notifier). Both were chan
 not known. The method buffer (system memory, size from CE_GET_FAULT_METHOD_BUFFER_SIZE) and cache attributes follow
 nvdriver; the failure happened both with and without that change.
 
-Next: a copy through tinygrad's own channels (`NVDevice`), then QMD 2.2 and a compiler.
+**Copies work (2026-12-15):** `copytest.py` passes host -> VRAM -> VRAM -> host up to 512 MiB through `NVDevice`
+(`sm_73`, 6 GPC x 6 TPC), about 1.6 GB/s to the card and 2.4 GB/s back at 64 MiB. User channels needed the same kind
+of fix as the golden one (no error notifier, USERD size 0x200). GSP-RM still posts "Bus Error" assert records during
+boot and device setup (ids 0x57f1344, 0x52aa0dc, 0x5291754); they did not stop copies and are unexplained.
+
+Next: QMD 2.2 and a compiler.
 
 ## Done
 1. Device match (0x2180 block: TU116) and chip name in `ops_nv.py` / `nvdev.py`; FB size from 0x100ce0.
@@ -21,7 +26,6 @@ Next: a copy through tinygrad's own channels (`NVDevice`), then QMD 2.2 and a co
 4. Turing GPFIFO, compute and copy classes.
 
 ## Left
-- User channels on hardware (`NVDevice`): they have their own parameters and may need the same two fixes.
 - QMD 2.2 (step 5): `NVProgram` raises NotImplementedError for Turing. nvdriver `tests/native-compute/oracle.c`
   fills one in; the field header (clc3c0qmd.h) comes from NVIDIA's open-gpu-doc.
 - Compiler (step 6): sm_75 through nvcc in Docker, or NAK. No tensor cores on TU116, so those kernels must be off.
