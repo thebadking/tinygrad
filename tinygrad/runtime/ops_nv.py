@@ -13,6 +13,7 @@ from tinygrad.renderer.cstyle import CUDARenderer, NVCCRenderer
 from tinygrad.runtime.autogen import nv_570, nv_580, nv_610, mesa
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.nv.nvdev import NVDev, NVMemoryManager
+from tinygrad.runtime.support.nv import turing
 from tinygrad.runtime.support.system import System, PCIIfaceBase, MAP_FIXED
 from tinygrad.renderer.nir import NAKRenderer
 if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl # noqa: F401 # pylint: disable=unused-import
@@ -45,10 +46,12 @@ class QMD:
   fields: dict[str, dict[str, tuple[int, int]]] = {}
 
   def __init__(self, dev:NVDevice, view:MMIOInterface|None=None, **kwargs):
-    self.ver, self.sz = (5, 0x60) if dev.iface.compute_class >= nv_gpu.BLACKWELL_COMPUTE_A else (3, 0x40)
+    self.ver, self.sz = (5, 0x60) if dev.iface.compute_class >= nv_gpu.BLACKWELL_COMPUTE_A else \
+                        (3, 0x40) if dev.iface.compute_class >= nv_gpu.AMPERE_COMPUTE_A else (2, 0x40)
 
     # Init fields from module
-    if (pref:="NVCEC0_QMDV05_00" if self.ver == 5 else "NVC6C0_QMDV03_00") not in QMD.fields:
+    if self.ver == 2: QMD.fields.setdefault(pref:="TURING_QMDV02_02", turing.QMD_V22)
+    elif (pref:="NVCEC0_QMDV05_00" if self.ver == 5 else "NVC6C0_QMDV03_00") not in QMD.fields:
       QMD.fields[pref] = {**{name[len(pref)+1:]: dt for name,dt in nv_gpu.__dict__.items() if name.startswith(pref) and isinstance(dt, tuple)},
         **{name[len(pref)+1:]+f"_{i}": dt(i) for name,dt in nv_gpu.__dict__.items() for i in range(8) if name.startswith(pref) and callable(dt)}}
 
@@ -149,7 +152,10 @@ class NVComputeQueue(NVCommandQueue):
     if self.active_qmd is None:
       if prg.dev.pma_enabled: self.nvm(1, nv_gpu.NVC6C0_PM_TRIGGER, 0)
       self.nvm(1, nv_gpu.NVC6C0_SEND_PCAS_A, qmd_buf.va_addr >> 8)
-      self.nvm(1, nv_gpu.NVC6C0_SEND_SIGNALING_PCAS2_B, 9)
+      if qmd.ver == 2: self.nvm(1, turing.SEND_SIGNALING_PCAS_B, turing.PCAS_INVALIDATE_AND_SCHEDULE)
+      else: self.nvm(1, nv_gpu.NVC6C0_SEND_SIGNALING_PCAS2_B, 9)
+    elif self.active_qmd.ver == 2:
+      self.active_qmd.write(dependent_qmd_pointer=qmd_buf.va_addr >> 8, dependent_qmd_type=1, dependent_qmd_schedule_enable=1)
     else:
       self.active_qmd.write(dependent_qmd0_pointer=qmd_buf.va_addr >> 8, dependent_qmd0_action=1, dependent_qmd0_prefetch=1, dependent_qmd0_enable=1)
 
@@ -168,7 +174,8 @@ class NVComputeQueue(NVCommandQueue):
 
           val_off = self.active_qmd.field_offset(f'release{i}_payload_lower' if self.active_qmd.ver<4 else f'release_semaphore{i}_payload_lower')
           self.bind_sints_to_mem(value & 0xffffffff, mem=self.active_qmd_buf.cpu_view(), fmt='I', offset=val_off)
-          self.bind_sints_to_mem(value >> 32, mem=self.active_qmd_buf.cpu_view(), fmt='I', offset=val_off+4)
+          # QMD 2.2 has a 32-bit payload (timelines stay below 2^31), and its four word report zeroes the upper half
+          if self.active_qmd.ver > 2: self.bind_sints_to_mem(value >> 32, mem=self.active_qmd_buf.cpu_view(), fmt='I', offset=val_off+4)
           return self
 
     self.nvm(0, nv_gpu.NVC56F_SEM_ADDR_LO, *data64_le(signal.value_addr), *data64_le(value),
@@ -249,7 +256,6 @@ class NVProgram(HCQProgram['NVDevice']):
   def __init__(self, dev:NVDevice, obj:TinyELF):
     self.dev, self.name, self.lib = dev, obj.name, obj.lib
     self.constbufs: dict[int, tuple[int, int]] = {0: (0, 0x160)} # dict[constbuf index, tuple[va_addr, size]]
-    if dev.sm_version < 0x800: raise NotImplementedError("Turing kernel launch (QMD 2.2) is not ported yet")
 
     if (NAK:=isinstance(dev.renderer, NAKRenderer)):
       image, self.cbuf_0 = memoryview(bytearray(obj.lib[ctypes.sizeof(info:=mesa.struct_nak_shader_info.from_buffer_copy(obj.lib)):])), []
@@ -297,21 +303,29 @@ class NVProgram(HCQProgram['NVDevice']):
         f'shader_local_memory_{"low" if NAK else "high"}_size_shifted4': self.dev.slm_per_thread>>4}
     else:
       if not NAK: self.cbuf_0[6:12] = [*data64_le(self.dev.shared_mem_window), *data64_le(self.dev.local_mem_window), *data64_le(0xfffdc0)]
-      qmd = {'qmd_major_version':3, 'sm_global_caching_enable':1, 'program_address_upper':hi32(prog_addr), 'program_address_lower':lo32(prog_addr),
+      if dev.iface.compute_class < nv_gpu.AMPERE_COMPUTE_A:
+        qmd = {'qmd_major_version':2, 'qmd_version':2, 'sm_global_caching_enable':1, 'program_address_upper':hi32(prog_addr),
+          'program_address_lower':lo32(prog_addr), 'shared_memory_size':self.shmem_usage, 'register_count_v':self.regs_usage,
+          'invalidate_instruction_cache':1, 'invalidate_shader_constant_cache':1, 'release_membar_type':1,
+          f'shader_local_memory_{"low" if NAK else "high"}_size':self.dev.slm_per_thread}
+      else: qmd = {'qmd_major_version':3, 'sm_global_caching_enable':1, 'program_address_upper':hi32(prog_addr), 'program_address_lower':lo32(prog_addr),
         'shared_memory_size':self.shmem_usage, 'register_count_v':self.regs_usage,
         f'shader_local_memory_{"low" if NAK else "high"}_size':self.dev.slm_per_thread}
 
+    # Turing's SMs have at most 64KB of shared memory (Ampere's 100KB), and it takes the size in multiples of 256 bytes
+    if (is_turing:=dev.iface.compute_class < nv_gpu.AMPERE_COMPUTE_A): qmd['shared_memory_size'] = self.shmem_usage = round_up(self.shmem_usage, 256)
     smem_cfg = min(shmem_conf * 1024 for shmem_conf in [32, 64, 100] if shmem_conf * 1024 >= self.shmem_usage) // 4096 + 1
+    if not is_turing: qmd.update(sass_version=dev.sass_version, program_prefetch_size=min(prog_sz>>8, 0x1ff),
+                                 program_prefetch_addr_upper_shifted=prog_addr>>40, program_prefetch_addr_lower_shifted=prog_addr>>8)
 
     self.qmd:QMD = QMD(dev, **qmd, qmd_group_id=0x3f, invalidate_texture_header_cache=1, invalidate_texture_sampler_cache=1,
       invalidate_texture_data_cache=1, invalidate_shader_data_cache=1, api_visible_call_limit=1, sampler_index=1, barrier_count=1,
       cwd_membar_type=nv_gpu.NVC6C0_QMDV03_00_CWD_MEMBAR_TYPE_L1_SYSMEMBAR, constant_buffer_invalidate_0=1, min_sm_config_shared_mem_size=smem_cfg,
-      target_sm_config_shared_mem_size=smem_cfg, max_sm_config_shared_mem_size=0x1a, program_prefetch_size=min(prog_sz>>8, 0x1ff),
-      sass_version=dev.sass_version, program_prefetch_addr_upper_shifted=prog_addr>>40, program_prefetch_addr_lower_shifted=prog_addr>>8)
+      target_sm_config_shared_mem_size=smem_cfg, max_sm_config_shared_mem_size=0x11 if is_turing else 0x1a)
 
     for i,(addr,sz) in self.constbufs.items():
       self.qmd.set_constant_buf_addr(i, addr)
-      self.qmd.write(**{f'constant_buffer_size_shifted4_{i}': sz, f'constant_buffer_valid_{i}': 1})
+      self.qmd.write(**{f'constant_buffer_size_shifted4_{i}': (sz + 15) >> 4 if is_turing else sz, f'constant_buffer_valid_{i}': 1})
 
     # Registers allocation granularity per warp is 256, warp allocation granularity is 4. Register file size is 65536.
     self.max_threads = ((65536 // round_up(max(1, self.regs_usage) * 32, 256)) // 4) * 4 * 32
@@ -631,9 +645,12 @@ class NVDevice(HCQCompiled[NVSignal]):
     # FIXME: no idea how to convert this for blackwells
     self.arch: str = "sm_120" if self.sm_version==0xa04 else f"sm_{(self.sm_version>>8)&0xff}{(val>>4) if (val:=self.sm_version&0xff) > 0xf else val}"
     self.sass_version = ((self.sm_version & 0xf00) >> 4) | (self.sm_version & 0xf)
+    # RM reports 7.3 for TU11x, but compilers know all of Turing as sm_75
+    if (is_turing:=self.sm_version >> 8 == 0x7): self.arch = "sm_75"
 
-    super().__init__(device, NVAllocator(self), [CUDARenderer, PTXRenderer, NVCCRenderer, NAKRenderer], NVProgram, NVSignal, NVComputeQueue,
-                     NVCopyQueue, arch=self.arch)
+    # NAK is the one compiler that runs natively on macOS, where Turing is only supported through TinyGPU
+    renderers = [NAKRenderer] if is_turing and OSX else [CUDARenderer, PTXRenderer, NVCCRenderer, NAKRenderer]
+    super().__init__(device, NVAllocator(self), renderers, NVProgram, NVSignal, NVComputeQueue, NVCopyQueue, arch=self.arch)
 
     self.pma_enabled = PMA.value > 0 and PROFILE >= 1
     if self.pma_enabled: self._prof_init()

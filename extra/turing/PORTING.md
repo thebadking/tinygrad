@@ -17,7 +17,21 @@ nvdriver; the failure happened both with and without that change.
 of fix as the golden one (no error notifier, USERD size 0x200). GSP-RM still posts "Bus Error" assert records during
 boot and device setup (ids 0x57f1344, 0x52aa0dc, 0x5291754); they did not stop copies and are unexplained.
 
-Next: QMD 2.2 and a compiler.
+**Kernel launch works (2026-12-15):** QMD 2.2 is ported (`tinygrad/runtime/support/nv/turing.py`'s `QMD_V22` field
+table, offsets from NVIDIA's open-gpu-doc `clc3c0qmd.h`, MIT). `computetest.py` runs real programs on the card and checks
+every result against Python: elementwise add, a 1M-int multiply-add, a reduction (needed a shared-memory size fix:
+Turing takes it in 256-byte units and its SMs cap out at 64 KiB, not Ampere's 100 KiB), a 256x256 float matmul, and
+1024x1024 / 2048x2048 matmuls of ones. The job layout was checked word-for-word against an independent packing built
+from NVIDIA's own header macros (nvdriver's test oracle, compiled and run separately).
+
+The compiler needed no Docker: Mesa's NAK compiler for NVIDIA GPUs installs from PyPI (`tinymesa`) and runs natively
+on macOS, so it's the renderer used for Turing here.
+
+**A language model answers on the card:** `python -m tinygrad.llm -m llama3.2:1b` (DEV=NV) loads Llama 3.2 1B and
+replies correctly, about 3.2 tok/s unoptimized. The per-step kernels are untuned for this card (tinygrad's hand-written
+fast kernels target AMD); `BEAM=2` tunes them against the real hardware, in progress, not yet measured.
+
+Next: see how much BEAM tuning helps; maybe hand-tune the worst kernels for TU11x if it's not enough.
 
 ## Done
 1. Device match (0x2180 block: TU116) and chip name in `ops_nv.py` / `nvdev.py`; FB size from 0x100ce0.

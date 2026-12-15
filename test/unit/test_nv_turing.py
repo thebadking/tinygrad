@@ -1,3 +1,4 @@
+import types
 """Offline tests for the Turing boot path. They check parsing, layout and the order of register accesses, not the hardware."""
 import ctypes, struct, unittest
 from tinygrad.helpers import fetch_fw
@@ -122,6 +123,23 @@ class TestBootSequence(unittest.TestCase):
     dev.regs[0x1438] = 0x10000
     with self.assertRaises(AssertionError): flcn.init_hw()
     self.assertNotIn(SEC2 + tu.CPUCTL, [a for a, _ in dev.log])
+
+
+class TestTuringQMD(unittest.TestCase):
+  def test_qmd_v22_matches_nvidia_header_packing(self):
+    # the expected words come from packing the same values with the macros of NVIDIA's clc3c0qmd.h (nvdriver's qmd oracle.c)
+    from tinygrad.runtime.ops_nv import QMD
+    q = QMD(types.SimpleNamespace(iface=types.SimpleNamespace(compute_class=0xc5c0)), sm_global_caching_enable=1, release0_enable=1,
+      invalidate_texture_header_cache=1, invalidate_texture_sampler_cache=1, invalidate_texture_data_cache=1,
+      invalidate_shader_data_cache=1, invalidate_instruction_cache=1, invalidate_shader_constant_cache=1, release_membar_type=1,
+      cwd_membar_type=1, api_visible_call_limit=1, cta_raster_width=1, cta_raster_height=1, cta_raster_depth=1,
+      min_sm_config_shared_mem_size=3, max_sm_config_shared_mem_size=25, target_sm_config_shared_mem_size=3, qmd_version=2,
+      qmd_major_version=2, cta_thread_dimension0=64, cta_thread_dimension1=1, cta_thread_dimension2=1, constant_buffer_valid_0=1,
+      register_count_v=8, release0_address_lower=0x678900a0, release0_address_upper=0x45, release0_structure_size=1,
+      release0_payload_lower=0xcafe, constant_buffer_addr_lower_0=0x45678900, constant_buffer_addr_upper_0=0x23,
+      constant_buffer_invalidate_0=1, constant_buffer_size_shifted4_0=23, program_address_lower=0x34567800, program_address_upper=0x12)
+    expected = {4:0x440, 5:0xfc000000, 11:0x4014000, 12:0x1, 13:0x1, 14:0x1, 17:0x320c0000, 18:0x400022, 19:0x10001, 20:0x60801, 23:0x678900a0, 24:0x80000045, 25:0xcafe, 32:0x45678900, 33:0xbc0023, 48:0x34567800, 49:0x12}
+    self.assertEqual([int.from_bytes(q.mv[i*4:i*4+4], "little") for i in range(64)], [expected.get(i, 0) for i in range(64)])
 
 if __name__ == "__main__":
   unittest.main()
