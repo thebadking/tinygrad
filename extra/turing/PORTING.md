@@ -31,6 +31,24 @@ on macOS, so it's the renderer used for Turing here.
 replies correctly, about 3.2 tok/s unoptimized. The per-step kernels are untuned for this card (tinygrad's hand-written
 fast kernels target AMD); `BEAM=2` tunes them against the real hardware, in progress, not yet measured.
 
+An LLM runs end to end: `python -m tinygrad.llm -m llama3.2:1b` (DEV=NV) answers correctly. Untuned it's ~3 tok/s;
+`BEAM=2` tunes the per-step kernels against the real card and gets Llama 3.2 1B to ~50-58 tok/s, on par with the M1's
+own GPU for a model this small (checked three ways against the M1: Ollama's default quant, the identical GGUF file
+in Ollama, and a matching-bit-depth MLX conversion — all land within a few tok/s of each other). The eGPU's case has
+to be made with a model too big or too compute-heavy for the M1's shared 8 GB, not a 1B model.
+
+## Ampere (GA10x) tensor-core unlock — prepared, UNTESTED, no hardware yet
+
+`tinygrad/runtime/support/nv/ampere_unlock.py` ports https://github.com/Zagitta/gpu-unlock's GA10x speed unlock (a
+documented Booter buffer overflow in `GspFwWprMeta`'s own signature fields, used to open the privilege mask on the
+two registers that halve GeForce's tensor-core rate, then write them directly). The byte-level payload construction
+is checked word-for-word against gpu-unlock's own `payload.c`, compiled and run separately (`TestAmpereUnlock`). The
+driver flow (reusing this project's own FWSEC/Booter code, since GA10x already boots through the same `NV_FLCN` path
+as Turing) is written but has run on nothing: there is no Ampere card in this project. `unlock_tensor_cores()` is not
+called from anywhere. Before running it on real hardware: read the module's docstring, watch its log, and treat an
+unexpected failure as a reason to stop, not retry.
+
+Next: see how much BEAM tuning helps on a bigger model
 Next: see how much BEAM tuning helps; maybe hand-tune the worst kernels for TU11x if it's not enough.
 
 ## Done

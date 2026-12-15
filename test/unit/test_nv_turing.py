@@ -141,5 +141,23 @@ class TestTuringQMD(unittest.TestCase):
     expected = {4:0x440, 5:0xfc000000, 11:0x4014000, 12:0x1, 13:0x1, 14:0x1, 17:0x320c0000, 18:0x400022, 19:0x10001, 20:0x60801, 23:0x678900a0, 24:0x80000045, 25:0xcafe, 32:0x45678900, 33:0xbc0023, 48:0x34567800, 49:0x12}
     self.assertEqual([int.from_bytes(q.mv[i*4:i*4+4], "little") for i in range(64)], [expected.get(i, 0) for i in range(64)])
 
+
+class TestAmpereUnlock(unittest.TestCase):
+  def test_payload_matches_gpu_unlock_oracle(self):
+    # expected words come from compiling and running gpu-unlock's own payload.c (gu_payload_build) against the same
+    # GA102 V67 words/slots and the same batched GA10x PLM write table, independently of this module's Python
+    from tinygrad.runtime.support.nv.ampere_unlock import GA102_V67, GA10X_PLM_WRITES, batch_writes, build_payload
+    batches = batch_writes(GA10X_PLM_WRITES, len(GA102_V67.slots))
+    self.assertEqual(len(batches), 1) # GA10x needs only 2 PLM writes, which fits in one 6-slot launch
+    buf = build_payload(GA102_V67, batches[0])
+    expected = {0x1100:0x7, 0xf93c:0x6140, 0xf944:0xfffff0ff, 0xf948:0x1fa7cc, 0xf950:0x1110, 0xf954:0x6140,
+      0xf95c:0xffffffff, 0xf960:0x823804, 0xf968:0x1110, 0xf96c:0x6140, 0xf974:0xffffffff, 0xf978:0x823804,
+      0xf980:0x1110, 0xf984:0x6140, 0xf98c:0xffffffff, 0xf990:0x823804, 0xf998:0x1110, 0xf99c:0x6140,
+      0xf9a4:0xffffffff, 0xf9a8:0x823804, 0xf9b0:0x1110, 0xf9b4:0x6140, 0xf9bc:0xffffffff, 0xf9c0:0x823804,
+      0xf9c8:0x1110, 0xf9cc:0x6140, 0xf9d8:0x3, 0xf9e0:0x576b, 0xf9e4:0x84c8, 0xf9f0:0xd52, 0xf9f4:0x81ee}
+    for off in range(0, len(buf), 4):
+      got = int.from_bytes(buf[off:off+4], "little")
+      self.assertEqual(got, expected.get(off, 0x19c), f"offset {off:#x}")
+
 if __name__ == "__main__":
   unittest.main()
